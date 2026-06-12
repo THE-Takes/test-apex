@@ -23,6 +23,8 @@
 (define CELL-REGEN-MS 15000.0)           ; 回復セルが増える間隔
 (define MUTEKI-SEQ '(#\m #\u #\t #\e #\k #\i)) ; 隠しコマンド
 (define MUTEKI-MS 30000.0)               ; ワンショットキルの持続時間
+(define JUMP-V 2.6)                      ; ジャンプ初速 (タイル/秒)
+(define GRAVITY 9.0)                     ; 重力加速度 (タイル/秒^2)
 
 ;; 武器: 名前 ダメージ 発射間隔ms 装弾数 リロードms 拡散rad
 (struct wpn (name dmg interval mag reload spread) #:transparent)
@@ -131,11 +133,12 @@
                 [alive? #:mutable]
                 [kills #:mutable] [deaths #:mutable]
                 [respawn-at #:mutable] [flash #:mutable]
-                [last-seen #:mutable]))
+                [last-seen #:mutable] [z #:mutable]))   ; z: ジャンプの高さ
 
 ;; BOT の思考状態
 (struct brain ([tx #:mutable] [ty #:mutable]
-               [next-fire #:mutable] [next-think #:mutable]))
+               [next-fire #:mutable] [next-think #:mutable]
+               [jvz #:mutable]))        ; ジャンプの縦速度
 
 ;; ======================================================================
 (define (start-game #:net [ctx #f]
@@ -160,6 +163,7 @@
   (define next-fire 0.0)
   (define cells 4) (define healing? #f) (define heal-until 0.0)
   (define slide-v 0.0)
+  (define pz 0.0) (define pvz 0.0)       ; ジャンプの高さと縦速度
   (define hitmark-until 0.0) (define dmg-flash-until 0.0)
   (define gun-kick 0.0) (define muzzle-until 0.0)
   (define aim-target #f)
@@ -226,6 +230,7 @@
       (vector-set! ammo i (wpn-mag (vector-ref WEAPONS i))))
     (set! reloading? #f) (set! healing? #f)
     (set! slide-v 0.0)
+    (set! pz 0.0) (set! pvz 0.0)
     (set! next-cell-at (+ (now-ms) CELL-REGEN-MS)))
 
   ;; ---------- キル / ダメージ ----------
@@ -401,6 +406,8 @@
                (set! heal-until (+ now 1500)))]
       [(#\c) (when (and alive? (key? 'shift))
                (set! slide-v 7.5))]
+      [(#\x) (when (and alive? (<= pz 0.001))   ; 接地中のみジャンプ
+               (set! pvz JUMP-V))]
       [(escape) (shutdown!)]
       [else (void)]))
 
@@ -411,8 +418,8 @@
       (define-values (bx by) (random-spawn))
       (hash-set! ents id
                  (ent id (format "BOT-~a" (add1 i))
-                      bx by bx by 0.0 MAX-HP MAX-SH #t 0 0 0.0 0.0 (now-ms)))
-      (hash-set! brains id (brain bx by 0.0 0.0))))
+                      bx by bx by 0.0 MAX-HP MAX-SH #t 0 0 0.0 0.0 (now-ms) 0.0))
+      (hash-set! brains id (brain bx by 0.0 0.0 0.0))))
 
   (define (bot-move! e dx dy)
     (define nx (+ (ent-x e) dx))
@@ -458,8 +465,16 @@
                (set-ent-x! e bx) (set-ent-y! e by)
                (set-ent-sx! e bx) (set-ent-sy! e by)
                (set-ent-hp! e MAX-HP) (set-ent-sh! e MAX-SH)
+               (set-ent-z! e 0.0) (set-brain-jvz! b 0.0)
                (set-ent-alive?! e #t))]
             [else
+             ;; ジャンプ物理
+             (let ([jvz (brain-jvz b)])
+               (when (or (> (ent-z e) 0.0) (> jvz 0.0))
+                 (set-ent-z! e (+ (ent-z e) (* jvz dt)))
+                 (set-brain-jvz! b (- jvz (* GRAVITY dt)))
+                 (when (<= (ent-z e) 0.0)
+                   (set-ent-z! e 0.0) (set-brain-jvz! b 0.0))))
              (define tgt (bot-pick-target e))
              (cond
                [tgt
@@ -477,6 +492,9 @@
                 (bot-move! e
                            (+ (* (cos ta) fwd sp) (* (cos strafe-a) wob sp))
                            (+ (* (sin ta) fwd sp) (* (sin strafe-a) wob sp)))
+                ;; 交戦中はたまにジャンプ
+                (when (and (<= (ent-z e) 0.001) (< (random) (* dt 0.6)))
+                  (set-brain-jvz! b JUMP-V))
                 ;; 射撃 (遠いほど命中率が下がる)
                 (when (> now (brain-next-fire b))
                   (set-brain-next-fire! b (+ now 550 (random 500)))
@@ -499,6 +517,14 @@
                 (set-ent-ang! e ta)
                 (bot-move! e (* (cos ta) 3.0 dt) (* (sin ta) 3.0 dt))])])))))
 
+  ;; ---------- ジャンプ物理 ----------
+  (define (update-jump dt)
+    (when (or (> pz 0.0) (> pvz 0.0))
+      (set! pz (+ pz (* pvz dt)))
+      (set! pvz (- pvz (* GRAVITY dt)))
+      (when (<= pz 0.0)
+        (set! pz 0.0) (set! pvz 0.0))))
+
   ;; ---------- 回復セルの自然増加 (15秒に1個) ----------
   (define (regen-cells now)
     (when (>= now next-cell-at)
@@ -509,7 +535,7 @@
   ;; ---------- ネットワーク ----------
   (define (handle-msg sid m now)
     (match m
-      [(list 'st id nm x y a alv hp2 sh2 k d w2)
+      [(list 'st id nm x y a alv hp2 sh2 k d w2 z)
        (unless (equal? id my-id)
          (define e (hash-ref ents id #f))
          (cond
@@ -525,13 +551,15 @@
             (set-ent-hp! e hp2) (set-ent-sh! e sh2)
             (set-ent-alive?! e alv)
             (set-ent-kills! e k) (set-ent-deaths! e d)
-            (set-ent-last-seen! e now)]
+            (set-ent-last-seen! e now)
+            (set-ent-z! e (exact->inexact z))]
            [else
             (hash-set! ents id
                        (ent id nm
                             (exact->inexact x) (exact->inexact y)
                             (exact->inexact x) (exact->inexact y)
-                            (exact->inexact a) hp2 sh2 alv k d 0.0 0.0 now))]))
+                            (exact->inexact a) hp2 sh2 alv k d 0.0 0.0 now
+                            (exact->inexact z)))]))
        (when (eq? role 'host) (host-relay! ctx m sid))]
       [(list 'shot id)
        (define e (hash-ref ents id #f))
@@ -575,14 +603,15 @@
     (when ctx
       (when (zero? (modulo tick-n 3))
         (net-send! ctx (list 'st my-id my-name px py pang
-                             alive? hp sh kills deaths cur-w))
+                             alive? hp sh kills deaths cur-w pz))
         (when (eq? role 'host)
           (for ([(id e) (in-hash ents)] #:when (< id 0))
             (net-send! ctx (list 'st id (ent-name e)
                                  (ent-x e) (ent-y e) (ent-ang e)
                                  (ent-alive? e)
                                  (ent-hp e) (ent-sh e)
-                                 (ent-kills e) (ent-deaths e) 0)))))))
+                                 (ent-kills e) (ent-deaths e) 0
+                                 (ent-z e))))))))
 
   ;; ---------- 試合進行 ----------
   (define (check-win now)
@@ -635,6 +664,7 @@
       (set! tick-n (add1 tick-n))
       (process-net now)
       (when (and alive? (not win-until)) (do-input now dt))
+      (update-jump dt)
       (update-bots now dt)
       (regen-cells now)
       (maybe-respawn now)
@@ -659,18 +689,20 @@
         (send bdc draw-rectangle (* x MMS) (* y MMS) MMS MMS)))
     (send bdc set-bitmap #f))
 
-  (define (draw-walls dc horizon)
+  ;; eye: 視点の高さ (タイル単位、地上=0.5、ジャンプで上がる)
+  (define (draw-walls dc horizon eye)
     (for ([i (in-range NCOLS)])
       (define ra (+ (- pang HALF-FOV) (* FOV (/ (+ i 0.5) NCOLS))))
       (define-values (rd side) (cast-ray px py ra))
       (define cd (max 0.05 (* rd (cos (- ra pang)))))
       (vector-set! zbuf i cd)
       (define lh (/ WALL-SCALE cd))
-      (define top (- horizon (/ lh 2)))
+      ;; 壁(高さ1)の上端: 視点が高いほど画面上では下がる
+      (define top (- horizon (* lh (- 1.0 eye))))
       (send dc set-brush (shade-for (if (= side 0) SHADES0 SHADES1) cd) 'solid)
       (send dc draw-rectangle (* i COLW) top COLW lh)))
 
-  (define (draw-sprite dc e horizon now)
+  (define (draw-sprite dc e horizon eye now)
     (define ex (ent-sx e)) (define ey (ent-sy e))
     (define d (max 0.3 (dist px py ex ey)))
     (define rel (norm-ang (- (atan (- ey py) (- ex px)) pang)))
@@ -679,7 +711,8 @@
       (define wallpix (/ WALL-SCALE d))
       (define sh* (* wallpix 0.72))
       (define sw (max 8 (* sh* 0.42)))
-      (define bottom (+ horizon (/ wallpix 2)))
+      ;; 足元 = 地面(z=0) + 相手のジャンプ高さ分だけ上へ
+      (define bottom (+ horizon (* wallpix (- eye (ent-z e)))))
       (define top (- bottom sh*))
       (define c (player-color (ent-id e)))
       (define cdark (player-color-dark (ent-id e)))
@@ -934,7 +967,7 @@
       (send dc set-font F-SMALL)
       (send dc set-text-foreground (col 200 200 210))
       (define txt
-        "WASD:移動  ←→:旋回  ↑↓:見上げ/見下ろし  Space:射撃  R:リロード  Q:シールド回復  Shift:ダッシュ  Shift+C:スライディング  1/2:武器  Tab:スコア  Esc:メニューへ")
+        "WASD:移動  ←→:旋回  ↑↓:見上げ/見下ろし  Space:射撃  X:ジャンプ  R:リロード  Q:シールド回復  Shift:ダッシュ  Shift+C:スライディング  1/2:武器  Tab:スコア  Esc:メニューへ")
       (define-values (tw th _a _b) (send dc get-text-extent txt))
       (send dc draw-text txt (max 8 (- (/ VIEW-W 2) (/ tw 2))) (- VIEW-H 86))))
 
@@ -950,12 +983,13 @@
     (send dc draw-rectangle 0 (max 0 horizon) VIEW-W
           (max 0 (- VIEW-H horizon)))
     ;; 壁
-    (draw-walls dc horizon)
+    (define eye (+ 0.5 pz))
+    (draw-walls dc horizon eye)
     ;; プレイヤー (遠い順)
     (define sorted
       (sort (for/list ([(id e) (in-hash ents)] #:when (ent-alive? e)) e)
             > #:key (λ (e) (dist2 px py (ent-sx e) (ent-sy e)))))
-    (for ([e sorted]) (draw-sprite dc e horizon now))
+    (for ([e sorted]) (draw-sprite dc e horizon eye now))
     ;; 武器と HUD
     (draw-gun dc now)
     (send dc set-smoothing 'smoothed)
