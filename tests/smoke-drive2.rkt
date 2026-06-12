@@ -4,6 +4,10 @@
 (define f (start-game #:name "確認用" #:bots 6))
 (define canvas (car (send f get-children)))
 (define (press k) (send canvas on-char (new key-event% [key-code k])))
+(define (release k)
+  (define e (new key-event% [key-code 'release]))
+  (send e set-key-release-code k)
+  (send canvas on-char e))
 (define n 0)
 (press #\w)
 (press #\space)
@@ -16,9 +20,7 @@
           (press 'left)
           (new timer% [interval 400] [just-once? #t]
                [notify-callback
-                (λ () (send canvas on-char
-                            (new key-event% [key-code 'release]
-                                 [key-release-code 'left])))]))
+                (λ () (release 'left))]))
         (send canvas snapshot (format "/tmp/apex-b~a.png" n))
         (when (= n 12)
           (send f show #f)

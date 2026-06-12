@@ -1,7 +1,7 @@
 #lang racket/gui
 ;; game.rkt — Apex Racket Legends ゲーム本体
 ;;   レイキャスティングによる疑似3D描画 / キーボード視点操作 / エイムアシスト
-;;   武器・シールド・リング(収縮ゾーン)・BOT・LAN対戦
+;;   武器・シールド・BOT・LAN対戦・隠しコマンド(MUTEKI)
 (require racket/math racket/match
          "maps.rkt" "net.rkt")
 
@@ -19,6 +19,10 @@
 (define KILL-TARGET 10)                  ; この数キルしたらチャンピオン
 (define MAX-HP 100)
 (define MAX-SH 50)
+(define MAX-CELLS 9)                     ; 回復セルの所持上限
+(define CELL-REGEN-MS 15000.0)           ; 回復セルが増える間隔
+(define MUTEKI-SEQ '(#\m #\u #\t #\e #\k #\i)) ; 隠しコマンド
+(define MUTEKI-MS 30000.0)               ; ワンショットキルの持続時間
 
 ;; 武器: 名前 ダメージ 発射間隔ms 装弾数 リロードms 拡散rad
 (struct wpn (name dmg interval mag reload spread) #:transparent)
@@ -81,6 +85,17 @@
 (define (player-color id)
   (if (< id 0) BOT-COL (vector-ref PCOLORS (modulo id 8))))
 
+;; 人型描画用: 暗めの色 (腕・脚) と肌色 (頭)
+(define (darken c k)
+  (col (exact-round (* (send c red) k))
+       (exact-round (* (send c green) k))
+       (exact-round (* (send c blue) k))))
+(define PCOLORS-DARK (for/vector ([c PCOLORS]) (darken c 0.55)))
+(define BOT-COL-DARK (darken BOT-COL 0.55))
+(define (player-color-dark id)
+  (if (< id 0) BOT-COL-DARK (vector-ref PCOLORS-DARK (modulo id 8))))
+(define SKIN-COL (col 238 203 173))
+
 (define N-SHADE 26)
 (define (mk-shades r g b)
   (for/vector ([i (in-range N-SHADE)])
@@ -93,7 +108,6 @@
 
 (define SKY-COL    (col 36 42 58))
 (define FLOOR-COL  (col 54 50 46))
-(define ZONE-COL   (col 190 90 240))
 (define WHITE      (col 235 235 235))
 (define YELLOW     (col 250 220 90))
 (define RED        (col 235 70 60))
@@ -149,7 +163,9 @@
   (define hitmark-until 0.0) (define dmg-flash-until 0.0)
   (define gun-kick 0.0) (define muzzle-until 0.0)
   (define aim-target #f)
-  (define zone-start (now-ms)) (define zone-r 26.0) (define zacc 0.0)
+  (define muteki-until 0.0)              ; 隠しコマンドの効果終了時刻
+  (define cheat-buf '())                 ; 直近に押されたキーの列
+  (define next-cell-at (+ (now-ms) CELL-REGEN-MS))
   (define win-until #f) (define winner-name "")
   (define feed '())
   (define disconnected? #f)
@@ -169,7 +185,6 @@
 
   (define (name-of id)
     (cond [(equal? id my-id) my-name]
-          [(eq? id 'zone) "リング"]
           [(and (exact-integer? id) (hash-ref ents id #f)) => ent-name]
           [else "???"]))
 
@@ -210,22 +225,21 @@
     (for ([i (in-range (vector-length WEAPONS))])
       (vector-set! ammo i (wpn-mag (vector-ref WEAPONS i))))
     (set! reloading? #f) (set! healing? #f)
-    (set! slide-v 0.0) (set! zacc 0.0))
+    (set! slide-v 0.0)
+    (set! next-cell-at (+ (now-ms) CELL-REGEN-MS)))
 
   ;; ---------- キル / ダメージ ----------
   (define (announce-kill! sid vid)
     (add-feed! (format "~a ▶ ~a" (name-of sid) (name-of vid)))
     (when (equal? sid my-id) (set! kills (add1 kills)))
-    (net-send! ctx (list 'kill (if (symbol? sid) sid sid) vid)))
+    (net-send! ctx (list 'kill sid vid)))
 
-  (define (damage-self! dmg sid #:pierce [pierce #f])
+  (define (damage-self! dmg sid)
     (when alive?
       (set! dmg-flash-until (+ (now-ms) 280))
-      (if pierce
-          (set! hp (- hp dmg))
-          (let ([sa (min sh dmg)])
-            (set! sh (- sh sa))
-            (set! hp (- hp (- dmg sa)))))
+      (let ([sa (min sh dmg)])
+        (set! sh (- sh sa))
+        (set! hp (- hp (- dmg sa))))
       (when (<= hp 0)
         (set! hp 0) (set! alive? #f)
         (set! deaths (add1 deaths))
@@ -234,13 +248,11 @@
         (announce-kill! sid my-id))))
 
   ;; BOT へのダメージ (authority 側でのみ呼ばれる)
-  (define (bot-damage! e dmg sid #:pierce [pierce #f])
+  (define (bot-damage! e dmg sid)
     (when (ent-alive? e)
-      (if pierce
-          (set-ent-hp! e (- (ent-hp e) dmg))
-          (let ([sa (min (ent-sh e) dmg)])
-            (set-ent-sh! e (- (ent-sh e) sa))
-            (set-ent-hp! e (- (ent-hp e) (- dmg sa)))))
+      (let ([sa (min (ent-sh e) dmg)])
+        (set-ent-sh! e (- (ent-sh e) sa))
+        (set-ent-hp! e (- (ent-hp e) (- dmg sa))))
       (when (<= (ent-hp e) 0)
         (set-ent-hp! e 0)
         (set-ent-alive?! e #f)
@@ -311,7 +323,9 @@
         (if (and (< d wd) (< ad rad) (< d bd))
             (values e d)
             (values best bd))))
-    (when hit (deal-damage! hit (wpn-dmg w))))
+    ;; MUTEKIモード中はワンショットキル
+    (when hit
+      (deal-damage! hit (if (< now muteki-until) 999 (wpn-dmg w)))))
 
   ;; ---------- 入力処理 (毎tick) ----------
   (define (do-input now dt)
@@ -360,8 +374,20 @@
           (start-reload! now)))
     (set! gun-kick (* gun-kick (expt 0.001 dt))))
 
+  ;; 隠しコマンド: m u t e k i の順に押すと30秒間ワンショットキル
+  (define (track-cheat! k now)
+    (when (char? k)
+      (set! cheat-buf (append cheat-buf (list k)))
+      (when (> (length cheat-buf) (length MUTEKI-SEQ))
+        (set! cheat-buf (take-right cheat-buf (length MUTEKI-SEQ))))
+      (when (equal? cheat-buf MUTEKI-SEQ)
+        (set! cheat-buf '())
+        (set! muteki-until (+ now MUTEKI-MS))
+        (add-feed! "MUTEKIモード発動! (30秒間ワンショットキル)"))))
+
   ;; 単発キー
   (define (handle-press k now)
+    (track-cheat! k now)
     (case k
       [(#\1) (when alive? (switch-weapon! 0 now))]
       [(#\2) (when alive? (switch-weapon! 1 now))]
@@ -473,31 +499,12 @@
                 (set-ent-ang! e ta)
                 (bot-move! e (* (cos ta) 3.0 dt) (* (sin ta) 3.0 dt))])])))))
 
-  ;; ---------- リング(収縮ゾーン) ----------
-  (define R0 24.0) (define R1 3.0)
-  (define GRACE 25000.0) (define SHRINK 150000.0)
-  (define (zone-radius-now now)
-    (define t (- now zone-start))
-    (cond [(< t GRACE) R0]
-          [(< t (+ GRACE SHRINK))
-           (+ R0 (* (- R1 R0) (/ (- t GRACE) SHRINK)))]
-          [else R1]))
-
-  (define (outside-zone? x y) (> (dist x y zcx zcy) zone-r))
-
-  (define (update-zone now dt)
-    (when authority? (set! zone-r (zone-radius-now now)))
-    (when (and alive? (outside-zone? px py))
-      (set! zacc (+ zacc (* 5.0 dt)))
-      (when (>= zacc 1.0)
-        (define d (exact-floor zacc))
-        (set! zacc (- zacc d))
-        (damage-self! d 'zone #:pierce #t)))
-    (when authority?
-      (for ([(id e) (in-hash ents)]
-            #:when (and (< id 0) (ent-alive? e)))
-        (when (outside-zone? (ent-x e) (ent-y e))
-          (bot-damage! e (* 5.0 dt) 'zone #:pierce #t)))))
+  ;; ---------- 回復セルの自然増加 (15秒に1個) ----------
+  (define (regen-cells now)
+    (when (>= now next-cell-at)
+      (set! next-cell-at (+ next-cell-at CELL-REGEN-MS))
+      (when (< cells MAX-CELLS)
+        (set! cells (add1 cells)))))
 
   ;; ---------- ネットワーク ----------
   (define (handle-msg sid m now)
@@ -541,8 +548,6 @@
        (add-feed! (format "~a ▶ ~a" (name-of ksid) (name-of kvid)))
        (when (equal? ksid my-id) (set! kills (add1 kills)))
        (when (eq? role 'host) (host-relay! ctx m sid))]
-      [(list 'zone r)
-       (unless authority? (set! zone-r (exact->inexact r)))]
       [(list 'bye id)
        (hash-remove! ents id)]
       [_ (void)]))
@@ -577,9 +582,7 @@
                                  (ent-x e) (ent-y e) (ent-ang e)
                                  (ent-alive? e)
                                  (ent-hp e) (ent-sh e)
-                                 (ent-kills e) (ent-deaths e) 0)))))
-      (when (and authority? (zero? (modulo tick-n 45)))
-        (net-send! ctx (list 'zone zone-r)))))
+                                 (ent-kills e) (ent-deaths e) 0)))))))
 
   ;; ---------- 試合進行 ----------
   (define (check-win now)
@@ -590,7 +593,6 @@
          (set! kills 0) (set! deaths 0)
          (for ([(id e) (in-hash ents)])
            (set-ent-kills! e 0) (set-ent-deaths! e 0))
-         (set! zone-start now)
          (respawn-self!))]
       [else
        (define everyone
@@ -634,7 +636,7 @@
       (process-net now)
       (when (and alive? (not win-until)) (do-input now dt))
       (update-bots now dt)
-      (update-zone now dt)
+      (regen-cells now)
       (maybe-respawn now)
       (smooth-ents now)
       (maybe-send-state now)
@@ -676,25 +678,39 @@
       (define cx (* VIEW-W (/ (+ rel HALF-FOV) FOV)))
       (define wallpix (/ WALL-SCALE d))
       (define sh* (* wallpix 0.72))
-      (define sw (max 6 (* sh* 0.45)))
+      (define sw (max 8 (* sh* 0.42)))
       (define bottom (+ horizon (/ wallpix 2)))
       (define top (- bottom sh*))
       (define c (player-color (ent-id e)))
+      (define cdark (player-color-dark (ent-id e)))
       (send dc set-pen "black" 0 'transparent)
-      (send dc set-brush c 'solid)
       (define drawn? #f)
+      ;; 人型シルエット: 頭(肌色) / 胴体(プレイヤー色) / 腕・2本の脚(暗色)
+      ;; Zバッファ判定のため縦スライスごとに描く
       (let loop ([x (- cx (/ sw 2))])
         (when (< x (+ cx (/ sw 2)))
           (define ci (exact-floor (/ x COLW)))
           (when (and (>= ci 0) (< ci NCOLS)
                      (> (vector-ref zbuf ci) (- d 0.25)))
             (set! drawn? #t)
-            (send dc draw-rectangle x top 3 sh*))
+            (define ar (abs (/ (- x cx) sw)))   ; 中心からの距離 0..0.5
+            (when (< ar 0.18)                   ; 頭
+              (send dc set-brush SKIN-COL 'solid)
+              (send dc draw-rectangle x top 3 (* sh* 0.16)))
+            (when (< ar 0.42)                   ; 胴体
+              (send dc set-brush c 'solid)
+              (send dc draw-rectangle x (+ top (* sh* 0.16)) 3 (* sh* 0.36)))
+            (when (>= ar 0.42)                  ; 腕
+              (send dc set-brush cdark 'solid)
+              (send dc draw-rectangle x (+ top (* sh* 0.20)) 3 (* sh* 0.28)))
+            (when (and (> ar 0.07) (< ar 0.34)) ; 脚 (中央に隙間)
+              (send dc set-brush cdark 'solid)
+              (send dc draw-rectangle x (+ top (* sh* 0.52)) 3 (* sh* 0.48))))
           (loop (+ x 3))))
       (when drawn?
         (when (> (ent-flash e) now)
           (send dc set-brush YELLOW 'solid)
-          (send dc draw-ellipse (- cx 5) (- bottom (* sh* 0.6)) 10 10))
+          (send dc draw-ellipse (- cx 5) (+ top (* sh* 0.30)) 10 10))
         (when (< d 18)
           (send dc set-font F-SMALL)
           (send dc set-text-foreground c)
@@ -741,15 +757,6 @@
     (send dc set-alpha 0.88)
     (send dc draw-bitmap mm-bmp ox oy)
     (send dc set-alpha 1.0)
-    ;; リング (ミニマップの範囲でクリップ)
-    (send dc set-clipping-rect ox oy (* MAP-W MMS) (* MAP-H MMS))
-    (send dc set-brush "black" 'transparent)
-    (send dc set-pen ZONE-COL 2 'solid)
-    (send dc draw-ellipse
-          (+ ox (* (- zcx zone-r) MMS)) (+ oy (* (- zcy zone-r) MMS))
-          (* 2 zone-r MMS) (* 2 zone-r MMS))
-    (send dc set-clipping-region #f)
-    (send dc set-pen "black" 0 'transparent)
     ;; 敵
     (for ([(id e) (in-hash ents)] #:when (ent-alive? e))
       (send dc set-brush (player-color id) 'solid)
@@ -768,7 +775,9 @@
   (define (draw-crosshair dc horizon now)
     (define cx (/ VIEW-W 2))
     (define cy horizon)
-    (define c (if aim-target RED WHITE))
+    (define c (cond [(< now muteki-until) YELLOW]
+                    [aim-target RED]
+                    [else WHITE]))
     (send dc set-pen c 2 'solid)
     (send dc draw-line (- cx 14) cy (- cx 5) cy)
     (send dc draw-line (+ cx 5) cy (+ cx 14) cy)
@@ -865,24 +874,14 @@
       (send dc draw-text (format "ホスト中 — あなたのIP: ~a" host-ip)
             16 (+ 14 (* (max 3 (length feed)) 22) 8))))
 
-  (define (draw-zone-status dc now)
-    (define t (- now zone-start))
-    (define txt
-      (cond [(< t GRACE)
-             (format "リング縮小まで ~a 秒"
-                     (exact-ceiling (/ (- GRACE t) 1000.0)))]
-            [(< t (+ GRACE SHRINK)) "リング縮小中!"]
-            [else "最終リング"]))
-    (send dc set-font F-HUD)
-    (send dc set-text-foreground ZONE-COL)
-    (define-values (tw th _a _b) (send dc get-text-extent txt))
-    (send dc draw-text txt (- (/ VIEW-W 2) (/ tw 2)) 12)
-    (when (and alive? (outside-zone? px py))
-      (define warn "⚠ リングの外にいます!")
+  (define (draw-muteki-status dc now)
+    (when (< now muteki-until)
+      (define txt (format "★ MUTEKI モード! 残り ~a 秒 ★"
+                          (exact-ceiling (/ (- muteki-until now) 1000.0))))
       (send dc set-font F-MID)
-      (send dc set-text-foreground RED)
-      (define-values (ww wh _c _d) (send dc get-text-extent warn))
-      (send dc draw-text warn (- (/ VIEW-W 2) (/ ww 2)) 40)))
+      (send dc set-text-foreground YELLOW)
+      (define-values (tw th _a _b) (send dc get-text-extent txt))
+      (send dc draw-text txt (- (/ VIEW-W 2) (/ tw 2)) 12)))
 
   (define (draw-scoreboard dc)
     (define rows
@@ -964,7 +963,7 @@
     (draw-bars dc now)
     (draw-ammo dc now)
     (draw-feed dc now)
-    (draw-zone-status dc now)
+    (draw-muteki-status dc now)
     (draw-minimap dc)
     (draw-help dc now)
     ;; 被弾フラッシュ
@@ -976,12 +975,6 @@
       (send dc draw-rectangle 0 (- VIEW-H 24) VIEW-W 24)
       (send dc draw-rectangle 0 0 24 VIEW-H)
       (send dc draw-rectangle (- VIEW-W 24) 0 24 VIEW-H)
-      (send dc set-alpha 1.0))
-    ;; リング外の紫ビネット
-    (when (and alive? (outside-zone? px py))
-      (send dc set-alpha 0.16)
-      (send dc set-brush ZONE-COL 'solid)
-      (send dc draw-rectangle 0 0 VIEW-W VIEW-H)
       (send dc set-alpha 1.0))
     ;; スコアボード
     (when (key? #\tab) (draw-scoreboard dc))

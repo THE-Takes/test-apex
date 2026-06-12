@@ -18,7 +18,7 @@
        [init-value (format "レジェンド~a" (random 1000))]))
 
 (define bots-slider
-  (new slider% [parent panel] [label "BOTの数 (ソロ/ホスト時)"]
+  (new slider% [parent panel] [label "BOTの数 (ソロ練習時のみ)"]
        [min-value 0] [max-value 6] [init-value 3]))
 
 (define (pname)
@@ -29,9 +29,8 @@
   (send frame show #f)
   (start-game #:net ctx
               #:name (pname)
-              #:bots (if (or (not ctx) (eq? (netctx-role ctx) 'host))
-                         (send bots-slider get-value)
-                         0)
+              ;; 対戦モードはプレイヤー同士のみ。BOT はソロ練習専用
+              #:bots (if ctx 0 (send bots-slider get-value))
               #:on-exit (λ () (send frame show #t))))
 
 (define (try thunk)

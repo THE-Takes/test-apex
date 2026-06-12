@@ -4,7 +4,7 @@
 (define h (start-host "ホスト"))
 (define c (start-client "127.0.0.1" "クライアント"))
 (printf "クライアントID: ~a\n" (netctx-my-id c))
-(define fh (start-game #:net h #:name "ホスト" #:bots 2))
+(define fh (start-game #:net h #:name "ホスト" #:bots 0))
 (define fc (start-game #:net c #:name "クライアント"))
 (new timer% [interval 5000] [just-once? #t]
      [notify-callback
