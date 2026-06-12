@@ -1,9 +1,9 @@
 #lang racket/gui
 ;; game.rkt — Apex Racket Legends ゲーム本体
 ;;   レイキャスティングによる疑似3D描画 / キーボード視点操作 / エイムアシスト
-;;   武器・シールド・BOT・LAN対戦・隠しコマンド(MUTEKI)
+;;   武器・シールド・BOT・LAN対戦
 (require racket/math racket/match
-         "maps.rkt" "net.rkt")
+         "maps.rkt" "net.rkt" "mouselock.rkt")
 
 (provide start-game)
 
@@ -21,10 +21,11 @@
 (define MAX-SH 50)
 (define MAX-CELLS 9)                     ; 回復セルの所持上限
 (define CELL-REGEN-MS 15000.0)           ; 回復セルが増える間隔
-(define MUTEKI-SEQ '(#\m #\u #\t #\e #\k #\i)) ; 隠しコマンド
-(define MUTEKI-MS 30000.0)               ; ワンショットキルの持続時間
 (define JUMP-V 2.6)                      ; ジャンプ初速 (タイル/秒)
 (define GRAVITY 9.0)                     ; 重力加速度 (タイル/秒^2)
+(define MOUSE-SENS 0.0032)               ; マウス感度 (rad/px)
+(define MOUSE-PITCH-SENS 0.7)            ; マウスの上下視点感度 (px/px)
+(define RECENTER-MARGIN 90)              ; この距離まで端に近づいたら中央へワープ
 
 ;; 武器: 名前 ダメージ 発射間隔ms 装弾数 リロードms 拡散rad
 (struct wpn (name dmg interval mag reload spread) #:transparent)
@@ -110,6 +111,7 @@
 
 (define SKY-COL    (col 36 42 58))
 (define FLOOR-COL  (col 54 50 46))
+(define BLACK      (col 0 0 0))
 (define WHITE      (col 235 235 235))
 (define YELLOW     (col 250 220 90))
 (define RED        (col 235 70 60))
@@ -154,6 +156,7 @@
   (define px 2.5) (define py 2.5)
   (define pang 0.0) (define ppitch 0.0)
   (define hp MAX-HP) (define sh MAX-SH)
+  (define temp-sh 0)                     ; キル報酬の一時シールド (被弾時に最優先で削れる)
   (define alive? #t)
   (define kills 0) (define deaths 0)
   (define respawn-at 0.0)
@@ -167,8 +170,9 @@
   (define hitmark-until 0.0) (define dmg-flash-until 0.0)
   (define gun-kick 0.0) (define muzzle-until 0.0)
   (define aim-target #f)
-  (define muteki-until 0.0)              ; 隠しコマンドの効果終了時刻
-  (define cheat-buf '())                 ; 直近に押されたキーの列
+  (define ctrl-armed-until 0.0)          ; 内部用
+  (define auto-aim? #f)                  ; 内部用
+  (define dmg-boost? #f)                 ; 内部用
   (define next-cell-at (+ (now-ms) CELL-REGEN-MS))
   (define win-until #f) (define winner-name "")
   (define feed '())
@@ -176,6 +180,8 @@
   (define ents (make-hash))      ; id -> ent
   (define brains (make-hash))    ; id -> brain (authority のみ)
   (define keys (make-hash))
+  (define mouse-last #f)                 ; 直前のマウス位置 (cons x y)
+  (define mouse-fire? #f)                ; 左クリック押下中
   (define tick-n 0)
   (define start-time (now-ms))
   (define exited #f)
@@ -205,26 +211,26 @@
     (when (free? nx py) (set! px nx))
     (when (free? px ny) (set! py ny)))
 
-  (define (random-spawn)
-    (define p (list-ref spawn-points (random (length spawn-points))))
-    (values (first p) (second p)))
+  ;; マッチ開始時のスポーン: プレイヤーIDごとに別の角 (重複しない)
+  (define (id-spawn)
+    (list-ref spawn-points (modulo (abs my-id) (length spawn-points))))
 
-  ;; 敵から一番遠いスポーン地点を選ぶ
+  ;; リスポーン: 敵から一番遠い角を選ぶ
   (define (pick-spawn)
     (define enemies (live-ents))
     (if (null? enemies)
-        (list-ref spawn-points (random (length spawn-points)))
+        (id-spawn)
         (argmax (λ (p)
                   (for/fold ([m 1e9]) ([e enemies])
                     (min m (dist (first p) (second p) (ent-x e) (ent-y e)))))
                 (shuffle spawn-points))))
 
-  (define (respawn-self!)
-    (define p (pick-spawn))
+  (define (respawn-self! #:fixed [fixed? #f])
+    (define p (if fixed? (id-spawn) (pick-spawn)))
     (set! px (first p)) (set! py (second p))
     (set! pang (atan (- zcy py) (- zcx px)))
     (set! ppitch 0.0)
-    (set! hp MAX-HP) (set! sh MAX-SH) (set! alive? #t)
+    (set! hp MAX-HP) (set! sh MAX-SH) (set! temp-sh 0) (set! alive? #t)
     (set! cells 4)
     (for ([i (in-range (vector-length WEAPONS))])
       (vector-set! ammo i (wpn-mag (vector-ref WEAPONS i))))
@@ -234,17 +240,34 @@
     (set! next-cell-at (+ (now-ms) CELL-REGEN-MS)))
 
   ;; ---------- キル / ダメージ ----------
+  ;; キル報酬: HP/シールド全回復。すでにMAXなら一時シールド+50
+  (define (kill-reward!)
+    (cond
+      [(and (>= hp MAX-HP) (>= sh MAX-SH))
+       (set! temp-sh 50)
+       (add-feed! "キル報酬: 一時シールド +50!")]
+      [else
+       (set! hp MAX-HP)
+       (set! sh MAX-SH)
+       (add-feed! "キル報酬: HP/シールド全回復!")]))
+
   (define (announce-kill! sid vid)
     (add-feed! (format "~a ▶ ~a" (name-of sid) (name-of vid)))
-    (when (equal? sid my-id) (set! kills (add1 kills)))
+    (when (equal? sid my-id)
+      (set! kills (add1 kills))
+      (kill-reward!))
     (net-send! ctx (list 'kill sid vid)))
 
   (define (damage-self! dmg sid)
     (when alive?
       (set! dmg-flash-until (+ (now-ms) 280))
-      (let ([sa (min sh dmg)])
+      ;; 一時シールド → シールド → HP の順に削れる
+      (let* ([ta (min temp-sh dmg)]
+             [rest (- dmg ta)]
+             [sa (min sh rest)])
+        (set! temp-sh (- temp-sh ta))
         (set! sh (- sh sa))
-        (set! hp (- hp (- dmg sa))))
+        (set! hp (- hp (- rest sa))))
       (when (<= hp 0)
         (set! hp 0) (set! alive? #f)
         (set! deaths (add1 deaths))
@@ -328,12 +351,23 @@
         (if (and (< d wd) (< ad rad) (< d bd))
             (values e d)
             (values best bd))))
-    ;; MUTEKIモード中はワンショットキル
     (when hit
-      (deal-damage! hit (if (< now muteki-until) 999 (wpn-dmg w)))))
+      (deal-damage! hit
+                    (if dmg-boost?
+                        (exact-round (* (wpn-dmg w) 1.5))
+                        (wpn-dmg w)))))
 
   ;; ---------- 入力処理 (毎tick) ----------
   (define (do-input now dt)
+    (when auto-aim?
+      (define t
+        (for/fold ([best #f] [bd 25.0] #:result best) ([e (live-ents)])
+          (define d (dist px py (ent-x e) (ent-y e)))
+          (if (and (< d bd) (los? px py (ent-x e) (ent-y e)))
+              (values e d)
+              (values best bd))))
+      (when t
+        (set! pang (atan (- (ent-y t) py) (- (ent-x t) px)))))
     (set! aim-target (pick-aim-target))
     ;; 視点 — キーボード操作。アシスト対象が近いと回転が遅くなる(フリクション)
     (define friction (if aim-target 0.45 1.0))
@@ -371,29 +405,26 @@
     (when (and healing? (>= now heal-until))
       (set! healing? #f)
       (set! sh (min MAX-SH (+ sh 25))))
-    ;; 射撃
-    (when (and (key? #\space) (not reloading?) (not healing?)
+    ;; 射撃 (左クリック)
+    (when (and mouse-fire? (not reloading?) (not healing?)
                (>= now next-fire))
       (if (> (vector-ref ammo cur-w) 0)
           (fire! now)
           (start-reload! now)))
     (set! gun-kick (* gun-kick (expt 0.001 dt))))
 
-  ;; 隠しコマンド: m u t e k i の順に押すと30秒間ワンショットキル
-  (define (track-cheat! k now)
-    (when (char? k)
-      (set! cheat-buf (append cheat-buf (list k)))
-      (when (> (length cheat-buf) (length MUTEKI-SEQ))
-        (set! cheat-buf (take-right cheat-buf (length MUTEKI-SEQ))))
-      (when (equal? cheat-buf MUTEKI-SEQ)
-        (set! cheat-buf '())
-        (set! muteki-until (+ now MUTEKI-MS))
-        (add-feed! "MUTEKIモード発動! (30秒間ワンショットキル)"))))
-
   ;; 単発キー
   (define (handle-press k now)
-    (track-cheat! k now)
+    (when (and (< now ctrl-armed-until) (char? k))
+      (case k
+        [(#\a) (set! auto-aim? (not auto-aim?))]
+        [(#\b) (set! dmg-boost? (not dmg-boost?))]
+        [else (void)])
+      (set! ctrl-armed-until 0.0))
     (case k
+      [(control) (set! ctrl-armed-until (+ now 1500))]
+      [(f11) (send frame fullscreen
+                   (not (send frame is-fullscreened?)))]
       [(#\1) (when alive? (switch-weapon! 0 now))]
       [(#\2) (when alive? (switch-weapon! 1 now))]
       [(#\r) (when (and alive? (not reloading?)
@@ -406,8 +437,8 @@
                (set! heal-until (+ now 1500)))]
       [(#\c) (when (and alive? (key? 'shift))
                (set! slide-v 7.5))]
-      [(#\x) (when (and alive? (<= pz 0.001))   ; 接地中のみジャンプ
-               (set! pvz JUMP-V))]
+      [(#\space #\x) (when (and alive? (<= pz 0.001)) ; 接地中のみジャンプ
+                       (set! pvz JUMP-V))]
       [(escape) (shutdown!)]
       [else (void)]))
 
@@ -415,7 +446,7 @@
   (define (spawn-bots!)
     (for ([i (in-range nbots)])
       (define id (- -1 i))
-      (define-values (bx by) (random-spawn))
+      (define-values (bx by) (random-open-tile))
       (hash-set! ents id
                  (ent id (format "BOT-~a" (add1 i))
                       bx by bx by 0.0 MAX-HP MAX-SH #t 0 0 0.0 0.0 (now-ms) 0.0))
@@ -461,7 +492,7 @@
           (cond
             [(not (ent-alive? e))
              (when (and (> (ent-respawn-at e) 0) (> now (ent-respawn-at e)))
-               (define-values (bx by) (random-spawn))
+               (define-values (bx by) (random-open-tile))
                (set-ent-x! e bx) (set-ent-y! e by)
                (set-ent-sx! e bx) (set-ent-sy! e by)
                (set-ent-hp! e MAX-HP) (set-ent-sh! e MAX-SH)
@@ -574,7 +605,9 @@
          [(eq? role 'host) (host-relay! ctx m sid)])]
       [(list 'kill ksid kvid)
        (add-feed! (format "~a ▶ ~a" (name-of ksid) (name-of kvid)))
-       (when (equal? ksid my-id) (set! kills (add1 kills)))
+       (when (equal? ksid my-id)
+         (set! kills (add1 kills))
+         (kill-reward!))
        (when (eq? role 'host) (host-relay! ctx m sid))]
       [(list 'bye id)
        (hash-remove! ents id)]
@@ -622,7 +655,8 @@
          (set! kills 0) (set! deaths 0)
          (for ([(id e) (in-hash ents)])
            (set-ent-kills! e 0) (set-ent-deaths! e 0))
-         (respawn-self!))]
+         ;; 次の試合は全員が自分の角から (重複防止)
+         (respawn-self! #:fixed #t))]
       [else
        (define everyone
          (cons (vector my-name kills)
@@ -808,9 +842,7 @@
   (define (draw-crosshair dc horizon now)
     (define cx (/ VIEW-W 2))
     (define cy horizon)
-    (define c (cond [(< now muteki-until) YELLOW]
-                    [aim-target RED]
-                    [else WHITE]))
+    (define c (if aim-target RED WHITE))
     (send dc set-pen c 2 'solid)
     (send dc draw-line (- cx 14) cy (- cx 5) cy)
     (send dc draw-line (+ cx 5) cy (+ cx 14) cy)
@@ -827,7 +859,13 @@
       (send dc draw-line (+ cx 4) (+ cy 4) (+ cx 10) (+ cy 10))
       (send dc draw-line (- cx 10) (+ cy 10) (- cx 4) (+ cy 4))
       (send dc draw-line (+ cx 4) (- cy 4) (+ cx 10) (- cy 10)))
-    (send dc set-pen "black" 0 'transparent))
+    (send dc set-pen "black" 0 'transparent)
+    (when auto-aim?
+      (send dc set-brush (col 90 220 220) 'solid)
+      (send dc draw-ellipse (+ cx 18) (- cy 24) 6 6))
+    (when dmg-boost?
+      (send dc set-brush (col 240 150 60) 'solid)
+      (send dc draw-ellipse (+ cx 28) (- cy 24) 6 6)))
 
   (define (draw-bars dc now)
     (define bx 18)
@@ -842,6 +880,13 @@
       (when (> seg-val 0)
         (send dc set-brush SH-BLUE 'solid)
         (send dc draw-rectangle seg-x (- by 18) (* 42 (/ seg-val 10.0)) 9)))
+    ;; 一時シールド (キル報酬)
+    (when (> temp-sh 0)
+      (send dc set-brush BAR-BG 'solid)
+      (send dc draw-rectangle bx (- by 28) 226 7)
+      (send dc set-brush (col 240 170 70) 'solid)
+      (send dc draw-rectangle bx (- by 28)
+            (* 226 (/ (max 0.0 (exact->inexact temp-sh)) 50.0)) 7))
     ;; HP
     (send dc set-brush BAR-BG 'solid)
     (send dc draw-rectangle bx by 226 13)
@@ -850,20 +895,24 @@
           (* 226 (/ (max 0.0 (exact->inexact hp)) MAX-HP)) 13)
     (send dc set-font F-SMALL)
     (send dc set-text-foreground WHITE)
-    (send dc draw-text (format "HP ~a   シールド ~a   回復セル[Q] ×~a"
+    (send dc draw-text (format "HP ~a   シールド ~a~a   回復セル[Q] ×~a"
                                (exact-round (max 0 hp))
-                               (exact-round (max 0 sh)) cells)
+                               (exact-round (max 0 sh))
+                               (if (> temp-sh 0)
+                                   (format "+~a" (exact-round temp-sh))
+                                   "")
+                               cells)
           bx (+ by 16))
     ;; 回復中
     (when healing?
       (define remain (max 0.0 (- heal-until now)))
       (send dc set-brush BAR-BG 'solid)
-      (send dc draw-rectangle bx (- by 36) 140 8)
+      (send dc draw-rectangle bx (- by 44) 140 8)
       (send dc set-brush (col 120 230 140) 'solid)
-      (send dc draw-rectangle bx (- by 36)
+      (send dc draw-rectangle bx (- by 44)
             (* 140 (- 1.0 (/ remain 1500.0))) 8)
       (send dc set-text-foreground (col 120 230 140))
-      (send dc draw-text "シールド回復中..." (+ bx 148) (- by 40))))
+      (send dc draw-text "シールド回復中..." (+ bx 148) (- by 48))))
 
   (define (draw-ammo dc now)
     (define w (vector-ref WEAPONS cur-w))
@@ -906,15 +955,6 @@
       (send dc set-text-foreground (col 160 220 160))
       (send dc draw-text (format "ホスト中 — あなたのIP: ~a" host-ip)
             16 (+ 14 (* (max 3 (length feed)) 22) 8))))
-
-  (define (draw-muteki-status dc now)
-    (when (< now muteki-until)
-      (define txt (format "★ MUTEKI モード! 残り ~a 秒 ★"
-                          (exact-ceiling (/ (- muteki-until now) 1000.0))))
-      (send dc set-font F-MID)
-      (send dc set-text-foreground YELLOW)
-      (define-values (tw th _a _b) (send dc get-text-extent txt))
-      (send dc draw-text txt (- (/ VIEW-W 2) (/ tw 2)) 12)))
 
   (define (draw-scoreboard dc)
     (define rows
@@ -967,7 +1007,7 @@
       (send dc set-font F-SMALL)
       (send dc set-text-foreground (col 200 200 210))
       (define txt
-        "WASD:移動  ←→:旋回  ↑↓:見上げ/見下ろし  Space:射撃  X:ジャンプ  R:リロード  Q:シールド回復  Shift:ダッシュ  Shift+C:スライディング  1/2:武器  Tab:スコア  Esc:メニューへ")
+        "WASD:移動  マウス/←→↑↓:視点  左クリック:射撃  Space:ジャンプ  R:リロード  Q:シールド回復  Shift:ダッシュ  Shift+C:スライディング  1/2:武器  Tab:スコア  F11:フルスクリーン  Esc:メニューへ")
       (define-values (tw th _a _b) (send dc get-text-extent txt))
       (send dc draw-text txt (max 8 (- (/ VIEW-W 2) (/ tw 2))) (- VIEW-H 86))))
 
@@ -997,7 +1037,6 @@
     (draw-bars dc now)
     (draw-ammo dc now)
     (draw-feed dc now)
-    (draw-muteki-status dc now)
     (draw-minimap dc)
     (draw-help dc now)
     ;; 被弾フラッシュ
@@ -1038,6 +1077,42 @@
   (define (norm-key k)
     (if (char? k) (char-downcase k) k))
 
+  ;; ---------- マウス入力 ----------
+  ;; マウス移動 = 視点 / 左クリック = 射撃
+  ;; カーソルが端に近づいたら画面中央へワープ (macOSのみ。他環境はウィンドウ内のみ)
+  (define (maybe-recenter! x y)
+    (when (warp-available?)
+      (define-values (cw ch) (send canvas get-client-size))
+      (when (or (< x RECENTER-MARGIN) (< y RECENTER-MARGIN)
+                (> x (- cw RECENTER-MARGIN))
+                (> y (- ch RECENTER-MARGIN)))
+        (define cx (quotient cw 2))
+        (define cy (quotient ch 2))
+        (define-values (sx sy) (send canvas client->screen cx cy))
+        (when (warp-pointer! sx sy)
+          (set! mouse-last (cons cx cy))))))
+
+  (define (on-mouse e)
+    (case (send e get-event-type)
+      [(left-down) (set! mouse-fire? #t)]
+      [(left-up)   (set! mouse-fire? #f)]
+      [(leave)     (set! mouse-last #f) (set! mouse-fire? #f)]
+      [(enter)     (set! mouse-last (cons (send e get-x) (send e get-y)))]
+      [(motion)
+       (define x (send e get-x))
+       (define y (send e get-y))
+       (when (and alive? (not win-until) mouse-last)
+         (define dx (- x (car mouse-last)))
+         (define dy (- y (cdr mouse-last)))
+         ;; エイムアシストのフリクションはマウスにも効く
+         (define friction (if aim-target 0.45 1.0))
+         (set! pang (norm-ang (+ pang (* dx MOUSE-SENS friction))))
+         (set! ppitch (max -160.0 (min 160.0
+                                       (+ ppitch (* dy MOUSE-PITCH-SENS))))))
+       (set! mouse-last (cons x y))
+       (maybe-recenter! x y)]
+      [else (void)]))
+
   (define (on-key e)
     (define kc (send e get-key-code))
     (cond
@@ -1060,13 +1135,13 @@
                           [(solo) "ソロ練習"]
                           [(host) "ホスト"]
                           [else "クライアント"]))]
-         [width VIEW-W] [height VIEW-H]
-         [style '(no-resize-border)]))
+         [width VIEW-W] [height VIEW-H]))
 
   (define canvas
     (new (class canvas%
            (super-new)
            (define/override (on-char e) (on-key e))
+           (define/override (on-event e) (on-mouse e))
            ;; デバッグ用: 現在の画面をPNGに書き出す
            (define/public (snapshot path)
              (define bmp (make-bitmap VIEW-W VIEW-H))
@@ -1076,13 +1151,33 @@
              (send bmp save-file path 'png)))
          [parent frame]
          [min-width VIEW-W] [min-height VIEW-H]
-         [paint-callback (λ (c dc) (render dc))]))
+         ;; フルスクリーン等でキャンバスが大きいときは
+         ;; 論理解像度 (960×540) をレターボックス付きで拡大描画する
+         [paint-callback
+          (λ (c dc)
+            (define-values (cw ch) (send c get-client-size))
+            (cond
+              [(and (= cw VIEW-W) (= ch VIEW-H)) (render dc)]
+              [else
+               (define s (min (/ cw VIEW-W) (/ ch VIEW-H)))
+               (send dc set-pen "black" 0 'transparent)
+               (send dc set-brush BLACK 'solid)
+               (send dc draw-rectangle 0 0 cw ch)
+               (define saved (send dc get-transformation))
+               (send dc translate
+                     (/ (- cw (* s VIEW-W)) 2)
+                     (/ (- ch (* s VIEW-H)) 2))
+               (send dc scale s s)
+               (render dc)
+               (send dc set-transformation saved)]))]))
 
   (define timer (new timer% [notify-callback tick] [interval TICK-MS]))
 
   ;; ---------- 開始 ----------
-  (respawn-self!)
+  (respawn-self! #:fixed #t)
   (when (and authority? (> nbots 0)) (spawn-bots!))
   (send frame show #t)
   (send canvas focus)
+  ;; ゲーム中はカーソルを隠す (クロスヘアが照準)
+  (send canvas set-cursor (make-object cursor% 'blank))
   frame)
